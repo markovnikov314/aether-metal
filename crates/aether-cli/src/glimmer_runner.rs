@@ -3,6 +3,7 @@
 //! End-to-end Muse-Glimmer-1.5-30B + DFlash-2 runner, parity checker, and M6 benchmark suite!
 
 use aether_rt::{
+    kv_cache::KvPrecision,
     models::{
         dflash2::DFlash2Drafter,
         muse_glimmer::MuseGlimmerModel,
@@ -51,6 +52,7 @@ pub struct RunConfig {
     pub prompt: String,
     pub max_tokens: usize,
     pub max_seq: usize,
+    pub kv_precision: KvPrecision,
     pub opts: DecodeOpts,
     pub sampling: SamplingParams,
     pub raw_prompt: bool,
@@ -106,6 +108,7 @@ pub fn make_radix_cache(
         model.cfg.sliding_window,
         df_layers,
         df_kvh,
+        model.kv_precision.fingerprint_tag(),
     );
     Ok(RadixPrefixCache::new(
         fp,
@@ -750,13 +753,14 @@ pub fn run_muse_glimmer(cfg: &RunConfig) -> Result<RunMetrics, Box<dyn std::erro
         .map(|d| d.cfg.dflash_config.target_layer_ids.clone())
         .unwrap_or_default();
 
-    let mut model = MuseGlimmerModel::load(ctx.clone(), &cfg.model_dir, cfg.max_seq, cap_layers)?;
+    let mut model = MuseGlimmerModel::load(ctx.clone(), &cfg.model_dir, cfg.max_seq, cap_layers, cfg.kv_precision)?;
     let load_sec = t_load.elapsed().as_secs_f64();
     let mem_after_load = ctx.mem_stats();
     if !cfg.quiet {
         eprintln!(
-            "[aether] Loaded Muse-Glimmer-1.5{} in {:.2}s | active={:.2} GB peak={:.2} GB (budget={:.2} GB)",
+            "[aether] Loaded Muse-Glimmer-1.5{} (kv={}) in {:.2}s | active={:.2} GB peak={:.2} GB (budget={:.2} GB)",
             if drafter.is_some() { " + DFlash-2" } else { "" },
+            cfg.kv_precision.as_str(),
             load_sec,
             mem_after_load.active_bytes as f64 / 1e9,
             mem_after_load.peak_bytes as f64 / 1e9,
@@ -789,11 +793,13 @@ pub fn run_muse_glimmer(cfg: &RunConfig) -> Result<RunMetrics, Box<dyn std::erro
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn bench_muse_glimmer(
     model_dir: &str,
     draft_dir: Option<&str>,
     max_tokens: usize,
     temp: f32,
+    kv_precision: KvPrecision,
     opts: DecodeOpts,
     warmup: usize,
     skip_prefill: bool,
@@ -822,12 +828,13 @@ pub fn bench_muse_glimmer(
         .as_ref()
         .map(|d| d.cfg.dflash_config.target_layer_ids.clone())
         .unwrap_or_default();
-    let mut model = MuseGlimmerModel::load(ctx.clone(), model_dir, 16384, cap_layers)?;
+    let mut model = MuseGlimmerModel::load(ctx.clone(), model_dir, 16384, cap_layers, kv_precision)?;
     let mem = ctx.mem_stats();
     println!("==========================================================================");
     println!(
-        "  AETHER Muse-Glimmer-1.5-30B{} (M={} mh={} suf={} i8={} | load {:.2}s | peak {:.2} GB)",
+        "  AETHER Muse-Glimmer-1.5-30B{} (kv={} M={} mh={} suf={} i8={} | load {:.2}s | peak {:.2} GB)",
         if drafter.is_some() { " + DFlash-2" } else { " (Plain)" },
+        kv_precision.as_str(),
         opts.tree_nodes, opts.multihop, opts.suffix_hybrid, opts.int8_decode,
         t_load.elapsed().as_secs_f64(),
         mem.peak_bytes as f64 / 1e9
@@ -967,6 +974,7 @@ pub fn run_bench_jsonl(
     model_dir: &str,
     draft_dir: Option<&str>,
     max_seq: usize,
+    kv_precision: KvPrecision,
     opts: DecodeOpts,
     prefix_cache: bool,
     prefix_cache_dir: Option<PathBuf>,
@@ -991,7 +999,7 @@ pub fn run_bench_jsonl(
         .as_ref()
         .map(|d| d.cfg.dflash_config.target_layer_ids.clone())
         .unwrap_or_default();
-    let mut model = MuseGlimmerModel::load(ctx.clone(), model_dir, max_seq, cap_layers)?;
+    let mut model = MuseGlimmerModel::load(ctx.clone(), model_dir, max_seq, cap_layers, kv_precision)?;
     let mut radix = if prefix_cache || prefix_cache_dir.is_some() {
         Some(make_radix_cache(&model, &drafter, prefix_ram_mb, prefix_cache_dir.clone(), prefix_disk_mb)?)
     } else {
@@ -1003,8 +1011,9 @@ pub fn run_bench_jsonl(
         None => "radix=OFF".to_string(),
     };
     eprintln!(
-        "[aether-jsonl] READY in {:.2}s (M={} mh={} suf={} i8={} {} | active={:.2} GB peak={:.2} GB)",
+        "[aether-jsonl] READY in {:.2}s (kv={} M={} mh={} suf={} i8={} {} | active={:.2} GB peak={:.2} GB)",
         t_load.elapsed().as_secs_f64(),
+        kv_precision.as_str(),
         opts.tree_nodes, opts.multihop, opts.suffix_hybrid, opts.int8_decode, rc_info,
         mem.active_bytes as f64 / 1e9, mem.peak_bytes as f64 / 1e9
     );

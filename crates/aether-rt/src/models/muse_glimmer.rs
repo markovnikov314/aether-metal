@@ -8,7 +8,7 @@
 //!   - Zero-snapshot Rotating BF16 KV (`ring_cap = 2080`) for 39 sliding layers & Linear BF16 for 13 global layers
 //!   - Direct target hidden capture at arbitrary `target_layer_ids` (e.g. `[1, 13, 25, 37, 49]`) for DFlash-2!
 
-use crate::kv_cache::{KvCacheLayer, KvMode};
+use crate::kv_cache::{KvCacheLayer, KvMode, KvPrecision};
 use crate::packed::{PackScratch, PackedLinear4, PrefillStageABuf};
 use crate::{GpuBuffer, MetalContext, Result, RtError};
 use aether_format::safetensors::SafetensorsStore;
@@ -285,6 +285,7 @@ pub struct MuseGlimmerModel {
 
     // Reusable zero-alloc activation scratch buffers (max chunk = 512, tree up to M=32)
     pub max_chunk: usize,
+    pub kv_precision: KvPrecision,
     pub use_int8_decode: bool,
     tok_buf: GpuBuffer,        // [512] i32
     tree_depth_buf: GpuBuffer, // [32] i32
@@ -300,6 +301,9 @@ pub struct MuseGlimmerModel {
     fa_o_part: GpuBuffer,      // [32, 32, 32, 128] f32
     fa_l_max: GpuBuffer,       // [32, 32, 32] f32
     fa_l_sum: GpuBuffer,       // [32, 32, 32] f32
+    kv_deq_k: Option<GpuBuffer>, // Reusable 1-layer BF16 scratch (<=64 MB) for 17.6 TF Q8 prefill!
+    kv_deq_v: Option<GpuBuffer>,
+    kv_deq_cap: usize,
     pub logits_buf: GpuBuffer, // [32, vocab_pad] bf16
     argmax_buf: GpuBuffer,     // [32] i32
     maxval_buf: GpuBuffer,     // [32] f32
@@ -317,6 +321,7 @@ impl MuseGlimmerModel {
         model_dir: P,
         max_seq: usize,
         capture_layers: Vec<usize>,
+        kv_precision: KvPrecision,
     ) -> Result<Self> {
         let dir = model_dir.as_ref();
         let cfg = MuseGlimmerTextConfig::from_model_dir(dir)?;
@@ -354,9 +359,12 @@ impl MuseGlimmerModel {
             "centered_rmsnorm_res_bf16",
             "centered_rmsnorm_res_prep_bf16",
             "qk_norm_rope_kv_store_bf16",
+            "qk_norm_rope_kv_store_q8",
             "attn_gate_mul_bf16",
             "swiglu_bf16",
             "kv_copy_slot_bf16",
+            "kv_copy_slot_q8",
+            "kv_dequant_q8_to_bf16",
             "copy_capture_slot_bf16",
             "logit_scale_softcap_argmax_bf16",
             "gemv_packed4_tile128_m1",
@@ -398,10 +406,13 @@ impl MuseGlimmerModel {
             "fa_m6_nax_gqa_tree_bf16",
             "fa_m6_tree_fast16_1pass_bf16",
             "fa_m6_tree_fast16_split_bf16",
+            "fa_m6_tree_fast16_1pass_q8",
+            "fa_m6_tree_fast16_split_q8",
             "fa_m6_splitkv_combine_bf16",
             "fa_m6_prefill_nax_bf16",
             "fa_m6_prefill_fast16_bk32_sg8_bf16",
             "fa_m6_prefill_v4_dsharded_bf16",
+            "fa_m6_prefill_fast16_bk32_sg8_q8",
             "gpu_gather_captures_bf16",
         ] {
             ctx.prewarm(k)?;
@@ -448,15 +459,18 @@ impl MuseGlimmerModel {
                 let up_proj = PackedLinear4::from_safetensors(&ctx, &store, &format!("{lp}.mlp.up_proj"), &mut scratch)?;
                 let down_proj = PackedLinear4::from_safetensors(&ctx, &store, &format!("{lp}.mlp.down_proj"), &mut scratch)?;
 
-                let kv_mode = if is_sliding {
-                    KvMode::RotatingBf16 {
+                let kv_mode = match (is_sliding, kv_precision) {
+                    (true, KvPrecision::Q8) => KvMode::RotatingQ8 {
                         sliding_window: cfg.sliding_window,
-                        // Must be >= sliding_window + max_chunk (2048 + 512 = 2560) so a 512-token
-                        // prefill chunk never overwrites live historical slots before attention reads them!
+                        // >= sliding_window + 512 (2560 = 40 * 64) prevents prefill/tree wrap aliasing!
                         ring_cap: cfg.sliding_window + 512,
-                    }
-                } else {
-                    KvMode::LinearBf16 { max_seq }
+                    },
+                    (false, KvPrecision::Q8) => KvMode::LinearQ8 { max_seq },
+                    (true, KvPrecision::Bf16) => KvMode::RotatingBf16 {
+                        sliding_window: cfg.sliding_window,
+                        ring_cap: cfg.sliding_window + 512,
+                    },
+                    (false, KvPrecision::Bf16) => KvMode::LinearBf16 { max_seq },
                 };
                 let kv = KvCacheLayer::new(&ctx, kv_mode, cfg.num_key_value_heads, cfg.head_dim)?;
 
@@ -499,6 +513,18 @@ impl MuseGlimmerModel {
         let fa_o_part = ctx.alloc_buffer(32 * 32 * cfg.num_attention_heads * cfg.head_dim * 4)?;
         let fa_l_max = ctx.alloc_buffer(32 * 32 * cfg.num_attention_heads * 4)?;
         let fa_l_sum = ctx.alloc_buffer(32 * 32 * cfg.num_attention_heads * 4)?;
+        // 1 reusable layer of BF16 scratch (capped at 64K slots = 64 MB) gives Q8 full 17.6 TF prefill!
+        let kv_deq_cap = if kv_precision == KvPrecision::Q8 {
+            max_seq.min(65536).max(cfg.sliding_window + 512)
+        } else {
+            0
+        };
+        let (kv_deq_k, kv_deq_v) = if kv_deq_cap > 0 {
+            let bytes = kv_deq_cap * cfg.num_key_value_heads * cfg.head_dim * 2;
+            (Some(ctx.alloc_buffer(bytes)?), Some(ctx.alloc_buffer(bytes)?))
+        } else {
+            (None, None)
+        };
         let logits_buf = ctx.alloc_buffer(32 * lm_head.n_pad * 2)?;
         let argmax_buf = ctx.alloc_buffer(32 * 4)?;
         let maxval_buf = ctx.alloc_buffer(32 * 4)?;
@@ -514,6 +540,7 @@ impl MuseGlimmerModel {
             final_norm,
             lm_head,
             max_chunk,
+            kv_precision,
             use_int8_decode: false,
             tok_buf,
             tree_depth_buf,
@@ -529,6 +556,9 @@ impl MuseGlimmerModel {
             fa_o_part,
             fa_l_max,
             fa_l_sum,
+            kv_deq_k,
+            kv_deq_v,
+            kv_deq_cap,
             logits_buf,
             argmax_buf,
             maxval_buf,
@@ -594,15 +624,30 @@ impl MuseGlimmerModel {
                     head_dim: hd as u32,
                 };
                 let need_bar = li + 1 == self.layers.len();
-                self.ctx.dispatch(
-                    "kv_copy_slot_bf16",
-                    &[self.layers[li].kv.k.arg(0), self.layers[li].kv.v.arg(1)],
-                    Some((&cp, 2)),
-                    ((total + 255) / 256, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    need_bar && (is_last_step || copies.len() > 1),
-                )?;
+                let layer_kv = &self.layers[li].kv;
+                if layer_kv.is_q8() {
+                    let km = layer_kv.k_meta.as_ref().unwrap();
+                    let vm = layer_kv.v_meta.as_ref().unwrap();
+                    self.ctx.dispatch(
+                        "kv_copy_slot_q8",
+                        &[layer_kv.k.arg(0), km.arg(1), layer_kv.v.arg(2), vm.arg(3)],
+                        Some((&cp, 4)),
+                        ((total + 255) / 256, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        need_bar && (is_last_step || copies.len() > 1),
+                    )?;
+                } else {
+                    self.ctx.dispatch(
+                        "kv_copy_slot_bf16",
+                        &[layer_kv.k.arg(0), layer_kv.v.arg(1)],
+                        Some((&cp, 2)),
+                        ((total + 255) / 256, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        need_bar && (is_last_step || copies.len() > 1),
+                    )?;
+                }
             }
         }
         let _ = self.ctx.commit_and_wait()?;
@@ -610,38 +655,53 @@ impl MuseGlimmerModel {
     }
 
     /// Extract a contiguous 64-token KV block `[block_idx*64 .. (block_idx+1)*64)` across all
-    /// global and sliding layers (Unified Memory zero-GPU direct slice copy!).
+    /// global and sliding layers (supports both Affine-8 Q8 and BF16!).
     /// Note: `ring_cap = 2560 = 40 * 64` guarantees zero mid-block wraparound.
     pub fn extract_kv_block(&self, block_idx: usize) -> (Vec<u8>, Vec<u8>) {
         let bt = crate::radix_cache::BLOCK_TOKENS;
-        let row_bytes = self.cfg.num_key_value_heads * self.cfg.head_dim * 2;
-        let blk_bytes = bt * row_bytes;
+        let is_q8 = self.kv_precision == KvPrecision::Q8;
+        let data_row = self.cfg.num_key_value_heads * self.cfg.head_dim * if is_q8 { 1 } else { 2 };
+        let meta_row = if is_q8 { self.cfg.num_key_value_heads * 4 } else { 0 };
+        let blk_data = bt * data_row;
+        let blk_meta = bt * meta_row;
+        let per_layer_bytes = 2 * (blk_data + blk_meta);
         let n_global = self.layers.iter().filter(|l| !l.is_sliding).count();
         let n_sliding = self.layers.len() - n_global;
-        let mut global_kv = Vec::with_capacity(n_global * 2 * blk_bytes);
-        let mut sliding_kv = Vec::with_capacity(n_sliding * 2 * blk_bytes);
+        let mut global_kv = Vec::with_capacity(n_global * per_layer_bytes);
+        let mut sliding_kv = Vec::with_capacity(n_sliding * per_layer_bytes);
         let logical_start = block_idx * bt;
 
         for l in &self.layers {
             let rcap = l.kv.ring_cap() as usize;
             let phys_start = if rcap > 0 { logical_start % rcap } else { logical_start };
-            let off = phys_start * row_bytes;
+            let d_off = phys_start * data_row;
+            let m_off = phys_start * meta_row;
             let dst = if l.is_sliding { &mut sliding_kv } else { &mut global_kv };
-            dst.extend_from_slice(&l.kv.k.as_slice()[off..off + blk_bytes]);
-            dst.extend_from_slice(&l.kv.v.as_slice()[off..off + blk_bytes]);
+            dst.extend_from_slice(&l.kv.k.as_slice()[d_off..d_off + blk_data]);
+            if is_q8 {
+                dst.extend_from_slice(&l.kv.k_meta.as_ref().unwrap().as_slice()[m_off..m_off + blk_meta]);
+            }
+            dst.extend_from_slice(&l.kv.v.as_slice()[d_off..d_off + blk_data]);
+            if is_q8 {
+                dst.extend_from_slice(&l.kv.v_meta.as_ref().unwrap().as_slice()[m_off..m_off + blk_meta]);
+            }
         }
         (global_kv, sliding_kv)
     }
 
     /// Restore a 64-token KV block into global layers (always) and sliding layers (when `Some`)
-    /// with strict slice & buffer bounds validation.
+    /// with strict slice & buffer bounds validation (supports both Affine-8 Q8 and BF16!).
     pub fn restore_kv_block(&mut self, block_idx: usize, global_kv: &[u8], sliding_kv: Option<&[u8]>) -> Result<()> {
         let bt = crate::radix_cache::BLOCK_TOKENS;
-        let row_bytes = self.cfg.num_key_value_heads * self.cfg.head_dim * 2;
-        let blk_bytes = bt * row_bytes;
+        let is_q8 = self.kv_precision == KvPrecision::Q8;
+        let data_row = self.cfg.num_key_value_heads * self.cfg.head_dim * if is_q8 { 1 } else { 2 };
+        let meta_row = if is_q8 { self.cfg.num_key_value_heads * 4 } else { 0 };
+        let blk_data = bt * data_row;
+        let blk_meta = bt * meta_row;
+        let per_layer_bytes = 2 * (blk_data + blk_meta);
         let n_global = self.layers.iter().filter(|l| !l.is_sliding).count();
         let n_sliding = self.layers.len() - n_global;
-        let exp_global = n_global * 2 * blk_bytes;
+        let exp_global = n_global * per_layer_bytes;
         if global_kv.len() != exp_global {
             return Err(RtError::InvalidArg(format!(
                 "global_kv block size mismatch: got {}, expected {exp_global}",
@@ -649,7 +709,7 @@ impl MuseGlimmerModel {
             )));
         }
         if let Some(skv) = sliding_kv {
-            let exp_sliding = n_sliding * 2 * blk_bytes;
+            let exp_sliding = n_sliding * per_layer_bytes;
             if skv.len() != exp_sliding {
                 return Err(RtError::InvalidArg(format!(
                     "sliding_kv block size mismatch: got {}, expected {exp_sliding}",
@@ -666,28 +726,47 @@ impl MuseGlimmerModel {
         for l in &mut self.layers {
             let rcap = l.kv.ring_cap() as usize;
             let phys_start = if rcap > 0 { logical_start % rcap } else { logical_start };
-            let dst_off = phys_start
-                .checked_mul(row_bytes)
+            let d_off = phys_start
+                .checked_mul(data_row)
                 .ok_or_else(|| RtError::InvalidArg("kv restore offset overflow".into()))?;
-            if dst_off + blk_bytes > l.kv.k.len() || dst_off + blk_bytes > l.kv.v.len() {
+            let m_off = phys_start
+                .checked_mul(meta_row)
+                .ok_or_else(|| RtError::InvalidArg("kv meta restore offset overflow".into()))?;
+            if d_off + blk_data > l.kv.k.len() || d_off + blk_data > l.kv.v.len() {
                 return Err(RtError::InvalidArg(format!(
                     "kv restore block {block_idx} exceeds max_seq capacity"
                 )));
             }
-            if l.is_sliding {
-                if let Some(skv) = sliding_kv {
-                    l.kv.k.as_mut_slice()[dst_off..dst_off + blk_bytes]
-                        .copy_from_slice(&skv[s_off..s_off + blk_bytes]);
-                    l.kv.v.as_mut_slice()[dst_off..dst_off + blk_bytes]
-                        .copy_from_slice(&skv[s_off + blk_bytes..s_off + 2 * blk_bytes]);
-                    s_off += 2 * blk_bytes;
+            if is_q8 {
+                let km_len = l.kv.k_meta.as_ref().unwrap().len();
+                let vm_len = l.kv.v_meta.as_ref().unwrap().len();
+                if m_off + blk_meta > km_len || m_off + blk_meta > vm_len {
+                    return Err(RtError::InvalidArg(format!(
+                        "kv meta restore block {block_idx} exceeds max_seq capacity"
+                    )));
                 }
+            }
+            let (src, cursor) = if l.is_sliding {
+                let Some(skv) = sliding_kv else { continue };
+                (skv, &mut s_off)
             } else {
-                l.kv.k.as_mut_slice()[dst_off..dst_off + blk_bytes]
-                    .copy_from_slice(&global_kv[g_off..g_off + blk_bytes]);
-                l.kv.v.as_mut_slice()[dst_off..dst_off + blk_bytes]
-                    .copy_from_slice(&global_kv[g_off + blk_bytes..g_off + 2 * blk_bytes]);
-                g_off += 2 * blk_bytes;
+                (global_kv, &mut g_off)
+            };
+            l.kv.k.as_mut_slice()[d_off..d_off + blk_data]
+                .copy_from_slice(&src[*cursor..*cursor + blk_data]);
+            *cursor += blk_data;
+            if is_q8 {
+                l.kv.k_meta.as_mut().unwrap().as_mut_slice()[m_off..m_off + blk_meta]
+                    .copy_from_slice(&src[*cursor..*cursor + blk_meta]);
+                *cursor += blk_meta;
+            }
+            l.kv.v.as_mut_slice()[d_off..d_off + blk_data]
+                .copy_from_slice(&src[*cursor..*cursor + blk_data]);
+            *cursor += blk_data;
+            if is_q8 {
+                l.kv.v_meta.as_mut().unwrap().as_mut_slice()[m_off..m_off + blk_meta]
+                    .copy_from_slice(&src[*cursor..*cursor + blk_meta]);
+                *cursor += blk_meta;
             }
         }
         Ok(())
@@ -781,15 +860,30 @@ impl MuseGlimmerModel {
                     };
                     // Barrier after each copy step when chained copies exist, and after the final layer!
                     let need_bar = li + 1 == self.layers.len();
-                    self.ctx.dispatch(
-                        "kv_copy_slot_bf16",
-                        &[self.layers[li].kv.k.arg(0), self.layers[li].kv.v.arg(1)],
-                        Some((&cp, 2)),
-                        ((total + 255) / 256, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        need_bar && (is_last_step || copies.len() > 1),
-                    )?;
+                    let layer_kv = &self.layers[li].kv;
+                    if layer_kv.is_q8() {
+                        let km = layer_kv.k_meta.as_ref().unwrap();
+                        let vm = layer_kv.v_meta.as_ref().unwrap();
+                        self.ctx.dispatch(
+                            "kv_copy_slot_q8",
+                            &[layer_kv.k.arg(0), km.arg(1), layer_kv.v.arg(2), vm.arg(3)],
+                            Some((&cp, 4)),
+                            ((total + 255) / 256, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            need_bar && (is_last_step || copies.len() > 1),
+                        )?;
+                    } else {
+                        self.ctx.dispatch(
+                            "kv_copy_slot_bf16",
+                            &[layer_kv.k.arg(0), layer_kv.v.arg(1)],
+                            Some((&cp, 2)),
+                            ((total + 255) / 256, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            need_bar && (is_last_step || copies.len() > 1),
+                        )?;
+                    }
                 }
             }
         }
@@ -820,9 +914,10 @@ impl MuseGlimmerModel {
 
         let num_layers = self.layers.len();
         let num_caps = self.capture_layers.len();
+        let is_q8 = self.kv_precision == KvPrecision::Q8;
         let use_split_fa = is_tree || m == 1;
-        let use_fast_tree_fa = is_tree && m >= 2;
-        let use_fast_prefill_fa = !use_split_fa && m >= 16;
+        let use_fast_tree_fa = if is_q8 { is_tree || m == 1 } else { is_tree && m >= 2 };
+        let use_fast_prefill_fa = if is_q8 { !use_fast_tree_fa } else { !use_split_fa && m >= 16 };
 
         for li in 0..num_layers {
             let layer = &self.layers[li];
@@ -834,7 +929,7 @@ impl MuseGlimmerModel {
                 layer.qkvg_proj.forward_in_pass(&self.ctx, &self.norm_buf, 0, &self.qkvg_buf, 0, m, sa_opt, true)?;
             }
 
-            // 2b. MEGA-FUSED Scaleless QK-Norm (+ 3.87x on Q) + NeoX RoPE (sliding only) + KV Cache Store!
+            // 2b. MEGA-FUSED Scaleless QK-Norm (+ 3.87x on Q) + NeoX RoPE (sliding only) + KV Cache Store (Q8 or BF16)!
             // Bit 1 of write_kv_cache outputs head-major pre-scaled Q [nq, M, D] for zero-Qs-TG NAX FA-M6!
             let qkp = QkRopeKvParams {
                 m: m as u32,
@@ -852,25 +947,49 @@ impl MuseGlimmerModel {
                 qk_eps: self.cfg.rms_norm_eps,
                 qk_scale_factor: self.cfg.qk_scale_factor,
                 rope_theta: layer.rope_theta,
-                write_kv_cache: if use_fast_prefill_fa || use_fast_tree_fa { 3 } else { 1 },
+                write_kv_cache: if is_q8 || use_fast_prefill_fa || use_fast_tree_fa { 3 } else { 1 },
             };
-            self.ctx.dispatch(
-                "qk_norm_rope_kv_store_bf16",
-                &[
-                    self.qkvg_buf.arg(0),
-                    self.dummy_buf.arg(1),
-                    self.dummy_buf.arg(2),
-                    self.tree_depth_buf.arg(3),
-                    self.q_buf.arg(4),
-                    layer.kv.k.arg(5),
-                    layer.kv.v.arg(6),
-                ],
-                Some((&qkp, 7)),
-                ((nq + 2 * nkv) as u32, m as u32, 1),
-                (64, 1, 1),
-                0,
-                true,
-            )?;
+            if is_q8 {
+                let km = layer.kv.k_meta.as_ref().unwrap();
+                let vm = layer.kv.v_meta.as_ref().unwrap();
+                self.ctx.dispatch(
+                    "qk_norm_rope_kv_store_q8",
+                    &[
+                        self.qkvg_buf.arg(0),
+                        self.dummy_buf.arg(1),
+                        self.dummy_buf.arg(2),
+                        self.tree_depth_buf.arg(3),
+                        self.q_buf.arg(4),
+                        layer.kv.k.arg(5),
+                        km.arg(6),
+                        layer.kv.v.arg(7),
+                        vm.arg(8),
+                    ],
+                    Some((&qkp, 9)),
+                    ((nq + 2 * nkv) as u32, m as u32, 1),
+                    (64, 1, 1),
+                    0,
+                    true,
+                )?;
+            } else {
+                self.ctx.dispatch(
+                    "qk_norm_rope_kv_store_bf16",
+                    &[
+                        self.qkvg_buf.arg(0),
+                        self.dummy_buf.arg(1),
+                        self.dummy_buf.arg(2),
+                        self.tree_depth_buf.arg(3),
+                        self.q_buf.arg(4),
+                        layer.kv.k.arg(5),
+                        layer.kv.v.arg(6),
+                    ],
+                    Some((&qkp, 7)),
+                    ((nq + 2 * nkv) as u32, m as u32, 1),
+                    (64, 1, 1),
+                    0,
+                    true,
+                )?;
+            }
 
             // Last-layer prefill optimization (Splash trick!): on non-final prefill chunks (logits_rows == 0),
             // layer 51 only needs to populate its KV cache — skip Attention, O-proj, and MLP completely!
@@ -912,42 +1031,91 @@ impl MuseGlimmerModel {
                 let g_blks = ((nq / nkv) as u32 + 7) / 8;
                 let m_blks = ((m as u32) + 15) / 16;
                 if splits == 1 {
-                    self.ctx.dispatch(
-                        "fa_m6_tree_fast16_1pass_bf16",
-                        &[
-                            self.q_buf.arg(0),
-                            layer.kv.k.arg(1),
-                            layer.kv.v.arg(2),
-                            self.tree_msk_buf.arg(3),
-                            self.tree_depth_buf.arg(4),
-                            self.attn_out_buf.arg(5),
-                            self.qkvg_buf.arg(6),
-                        ],
-                        Some((&fp, 7)),
-                        (1, nkv as u32, g_blks * m_blks),
-                        (256, 1, 1),
-                        0,
-                        true,
-                    )?;
+                    if is_q8 {
+                        let km = layer.kv.k_meta.as_ref().unwrap();
+                        let vm = layer.kv.v_meta.as_ref().unwrap();
+                        self.ctx.dispatch(
+                            "fa_m6_tree_fast16_1pass_q8",
+                            &[
+                                self.q_buf.arg(0),
+                                layer.kv.k.arg(1),
+                                km.arg(2),
+                                layer.kv.v.arg(3),
+                                vm.arg(4),
+                                self.tree_msk_buf.arg(5),
+                                self.tree_depth_buf.arg(6),
+                                self.attn_out_buf.arg(7),
+                                self.qkvg_buf.arg(8),
+                            ],
+                            Some((&fp, 9)),
+                            (1, nkv as u32, g_blks * m_blks),
+                            (256, 1, 1),
+                            0,
+                            true,
+                        )?;
+                    } else {
+                        self.ctx.dispatch(
+                            "fa_m6_tree_fast16_1pass_bf16",
+                            &[
+                                self.q_buf.arg(0),
+                                layer.kv.k.arg(1),
+                                layer.kv.v.arg(2),
+                                self.tree_msk_buf.arg(3),
+                                self.tree_depth_buf.arg(4),
+                                self.attn_out_buf.arg(5),
+                                self.qkvg_buf.arg(6),
+                            ],
+                            Some((&fp, 7)),
+                            (1, nkv as u32, g_blks * m_blks),
+                            (256, 1, 1),
+                            0,
+                            true,
+                        )?;
+                    }
                 } else {
-                    self.ctx.dispatch(
-                        "fa_m6_tree_fast16_split_bf16",
-                        &[
-                            self.q_buf.arg(0),
-                            layer.kv.k.arg(1),
-                            layer.kv.v.arg(2),
-                            self.tree_msk_buf.arg(3),
-                            self.tree_depth_buf.arg(4),
-                            self.fa_o_part.arg(5),
-                            self.fa_l_max.arg(6),
-                            self.fa_l_sum.arg(7),
-                        ],
-                        Some((&fp, 8)),
-                        (splits, nkv as u32, g_blks * m_blks),
-                        (256, 1, 1),
-                        0,
-                        true,
-                    )?;
+                    if is_q8 {
+                        let km = layer.kv.k_meta.as_ref().unwrap();
+                        let vm = layer.kv.v_meta.as_ref().unwrap();
+                        self.ctx.dispatch(
+                            "fa_m6_tree_fast16_split_q8",
+                            &[
+                                self.q_buf.arg(0),
+                                layer.kv.k.arg(1),
+                                km.arg(2),
+                                layer.kv.v.arg(3),
+                                vm.arg(4),
+                                self.tree_msk_buf.arg(5),
+                                self.tree_depth_buf.arg(6),
+                                self.fa_o_part.arg(7),
+                                self.fa_l_max.arg(8),
+                                self.fa_l_sum.arg(9),
+                            ],
+                            Some((&fp, 10)),
+                            (splits, nkv as u32, g_blks * m_blks),
+                            (256, 1, 1),
+                            0,
+                            true,
+                        )?;
+                    } else {
+                        self.ctx.dispatch(
+                            "fa_m6_tree_fast16_split_bf16",
+                            &[
+                                self.q_buf.arg(0),
+                                layer.kv.k.arg(1),
+                                layer.kv.v.arg(2),
+                                self.tree_msk_buf.arg(3),
+                                self.tree_depth_buf.arg(4),
+                                self.fa_o_part.arg(5),
+                                self.fa_l_max.arg(6),
+                                self.fa_l_sum.arg(7),
+                            ],
+                            Some((&fp, 8)),
+                            (splits, nkv as u32, g_blks * m_blks),
+                            (256, 1, 1),
+                            0,
+                            true,
+                        )?;
+                    }
                     self.ctx.dispatch(
                         "fa_m6_splitkv_combine_bf16",
                         &[
@@ -1040,7 +1208,77 @@ impl MuseGlimmerModel {
                     gate_stride: qkvg_dim as u32,
                     gate_offset,
                 };
-                if m >= 32 && (fp.ring_cap == 0 || fp.ring_cap % 128 == 0) {
+                if is_q8 {
+                    let km = layer.kv.k_meta.as_ref().unwrap();
+                    let vm = layer.kv.v_meta.as_ref().unwrap();
+                    let rcap = layer.kv.ring_cap() as usize;
+                    let active_slots = if rcap > 0 { (prev_off + m).min(rcap) } else { prev_off + m };
+                    if m >= 32 && active_slots <= self.kv_deq_cap && (rcap == 0 || rcap % 128 == 0) {
+                        // Dequantize this single layer's Q8 KV -> reusable BF16 scratch (0.01-0.35 ms),
+                        // then run our 17.6 TFLOPS D-sharded 2-barrier direct-tensor FlashAttention!
+                        #[repr(C)]
+                        #[derive(Clone, Copy, Pod, Zeroable)]
+                        struct KvDeqParams { num_slots: u32, num_kv_heads: u32, head_dim: u32, pad0: u32 }
+                        let dp = KvDeqParams {
+                            num_slots: active_slots as u32,
+                            num_kv_heads: nkv as u32,
+                            head_dim: hd as u32,
+                            pad0: 0,
+                        };
+                        let dk = self.kv_deq_k.as_ref().unwrap();
+                        let dv = self.kv_deq_v.as_ref().unwrap();
+                        self.ctx.dispatch(
+                            "kv_dequant_q8_to_bf16",
+                            &[
+                                layer.kv.k.arg(0),
+                                km.arg(1),
+                                layer.kv.v.arg(2),
+                                vm.arg(3),
+                                dk.arg(4),
+                                dv.arg(5),
+                            ],
+                            Some((&dp, 6)),
+                            (active_slots as u32, (2 * nkv) as u32, 1),
+                            (32, 1, 1),
+                            0,
+                            true,
+                        )?;
+                        self.ctx.dispatch(
+                            "fa_m6_prefill_v4_dsharded_bf16",
+                            &[
+                                self.q_buf.arg(0),
+                                dk.arg(1),
+                                dv.arg(2),
+                                self.attn_out_buf.arg(3),
+                                self.qkvg_buf.arg(4),
+                            ],
+                            Some((&fp, 5)),
+                            (((m as u32) + 31) / 32, nq as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            true,
+                        )?;
+                    } else {
+                        let g_per_kv = (nq / nkv) as u32;
+                        self.ctx.dispatch(
+                            "fa_m6_prefill_fast16_bk32_sg8_q8",
+                            &[
+                                self.q_buf.arg(0),
+                                layer.kv.k.arg(1),
+                                km.arg(2),
+                                layer.kv.v.arg(3),
+                                vm.arg(4),
+                                self.attn_out_buf.arg(5),
+                                self.qkvg_buf.arg(6),
+                            ],
+                            Some((&fp, 7)),
+                            (((m as u32) + 15) / 16, nkv as u32, (g_per_kv + 7) / 8),
+                            (256, 1, 1),
+                            0,
+                            true,
+                        )?;
+                    }
+                } else if m >= 32 && (fp.ring_cap == 0 || fp.ring_cap % 128 == 0) {
                     self.ctx.dispatch(
                         "fa_m6_prefill_v4_dsharded_bf16",
                         &[

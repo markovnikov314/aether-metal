@@ -1506,6 +1506,484 @@ kernel void fa_m6_tree_fast16_split_bf16(
 }
 
 // ============================================================================
+// Affine-8 Q8 KV Cache FlashAttention Suite (Prefill + Tree/M=1 Decode)
+//   - Cuts KV VRAM & DRAM bandwidth nearly 2x (132 B vs 256 B per head vector!)
+//   - Packed half2(scale, min) metadata: 1 coalesced 32-bit load per vector!
+// ============================================================================
+
+// 1. Fast Q8 Prefill (BK=32, NSG=8, 16 KB TG -> handles M = 1..31 tail/short prefill)
+template <int BK, int NSG>
+inline void fa_m6_prefill_fast16_q8_impl(
+    device bfloat*       Q_hm,
+    device const uchar*  K_q8,
+    device const half2*  K_meta,
+    device const uchar*  V_q8,
+    device const half2*  V_meta,
+    device bfloat*       O_out,
+    device const bfloat* qkvg_buf,
+    constant FaDecodeParams& p,
+    threadgroup bfloat*  Ks,
+    threadgroup bfloat*  Vs,
+    uint3 tgid, uint tid, uint sg, uint lane)
+{
+    constexpr int BM  = 16;
+    constexpr int D   = 128;
+    constexpr int NB  = BK / 16;
+    constexpr uint NTH = NSG * 32;
+
+    uint q_start = tgid.x * BM;
+    uint kvh     = tgid.y;
+    uint g_blk   = tgid.z;
+    if (q_start >= p.M || kvh >= p.num_kv_heads) return;
+
+    uint G = p.num_q_heads / p.num_kv_heads;
+    uint g_base   = g_blk * NSG;
+    uint qh_sg    = kvh * G + min(g_base + sg, G - 1);
+    bool sg_valid = (g_base + sg) < G;
+
+    constexpr auto descQK = matmul2d_descriptor(
+        16, BK, D, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto descPV = matmul2d_descriptor(
+        16, D, BK, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descQK, execution_simdgroups<1>> opQK;
+    matmul2d<descPV, execution_simdgroups<1>> opPV;
+
+    uint q0_off = (p.M >= 16) ? min(q_start, p.M - 16) : 0;
+    uint q_rows = min(16u, p.M - q0_off);
+    device bfloat* q_head_ptr = Q_hm + ulong(qh_sg) * p.M * D;
+    array<int32_t, 2> q_strides = {1, D};
+    auto tQ = tensor(q_head_ptr + ulong(q0_off) * D, dextents<int32_t, 2>(D, int(q_rows)), q_strides);
+    auto tK = tensor(Ks, dextents<int32_t, 2>(D, BK));
+    auto tV = tensor(Vs, dextents<int32_t, 2>(D, BK));
+
+    auto cS = opQK.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(tQ)>, remove_addrspace_t<decltype(tK)>, float>();
+    auto cP = opPV.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto cO = opPV.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(cP)>, remove_addrspace_t<decltype(tV)>, float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) cO[i] = 0.0f;
+
+    short2 coord = fa_frag_coord(lane);
+    int fm = coord.y, fn = coord.x;
+
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+    uint qm0 = q0_off + uint(fm), qm1 = q0_off + uint(fm + 8);
+    uint qp0 = p.kv_len + qm0,    qp1 = p.kv_len + qm1;
+
+    uint t_beg = 0;
+    uint t_end = p.kv_len + min(q_start + uint(BM), p.M);
+    if (p.sliding_window > 0 && (p.kv_len + q0_off) >= p.sliding_window) {
+        t_beg = (p.kv_len + q0_off) - p.sliding_window + 1;
+    }
+
+    ulong kv_stride = ulong(p.num_kv_heads) * D;
+    ulong kv_h_off  = ulong(kvh) * D;
+    uint rcap = p.ring_cap;
+
+    for (uint t0 = t_beg; t0 < t_end; t0 += BK) {
+        uint tile_len = min(uint(BK), t_end - t0);
+        bool need_mask = (tile_len < uint(BK))
+                      || (t0 + BK > p.kv_len + q0_off)
+                      || (p.sliding_window > 0 && t0 < t_beg + uint(BM));
+
+        uint base_phys = (rcap > 0) ? (t0 % rcap) : t0;
+        for (uint idx = tid; idx < (BK * D) / 4; idx += NTH) {
+            uint tr = idx >> 5;
+            uint c  = (idx & 31u) * 4;
+            if (tr < tile_len) {
+                uint phys = base_phys + tr;
+                if (rcap > 0 && phys >= rcap) phys -= rcap;
+                ulong sidx = ulong(phys) * p.num_kv_heads + kvh;
+                ulong off  = ulong(phys) * kv_stride + kv_h_off + c;
+                half2 km = K_meta[sidx];
+                half2 vm = V_meta[sidx];
+                uchar4 kq = *(device const uchar4*)(K_q8 + off);
+                uchar4 vq = *(device const uchar4*)(V_q8 + off);
+                *(threadgroup bfloat4*)(Ks + tr * D + c) = bfloat4(fma(float4(kq), float(km.x), float(km.y)));
+                *(threadgroup bfloat4*)(Vs + tr * D + c) = bfloat4(fma(float4(vq), float(vm.x), float(vm.y)));
+            } else {
+                *(threadgroup bfloat4*)(Ks + tr * D + c) = bfloat4(0.0bf);
+                *(threadgroup bfloat4*)(Vs + tr * D + c) = bfloat4(0.0bf);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        opQK.run(tQ, tK, cS);
+
+        float rma = -INFINITY, rmb = -INFINITY;
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float sa = cS[b * 8 + c], sb = cS[b * 8 + 4 + c];
+                if (need_mask) {
+                    uint tc = uint(b * 16 + fn + c), t = t0 + tc;
+                    bool va = (tc < tile_len) && (t <= qp0) && (p.sliding_window == 0 || qp0 < t + p.sliding_window);
+                    bool vb = (tc < tile_len) && (t <= qp1) && (p.sliding_window == 0 || qp1 < t + p.sliding_window);
+                    if (!va) { sa = -INFINITY; cS[b * 8 + c] = -INFINITY; }
+                    if (!vb) { sb = -INFINITY; cS[b * 8 + 4 + c] = -INFINITY; }
+                }
+                rma = max(rma, sa); rmb = max(rmb, sb);
+            }
+        }
+        rma = max(rma, simd_shuffle_xor(rma, ushort(1))); rma = max(rma, simd_shuffle_xor(rma, ushort(8)));
+        rmb = max(rmb, simd_shuffle_xor(rmb, ushort(1))); rmb = max(rmb, simd_shuffle_xor(rmb, ushort(8)));
+
+        float mna = max(m0, rma), mnb = max(m1, rmb);
+        float aa = (m0 == -INFINITY || mna == -INFINITY) ? 0.0f : fast::exp2(m0 - mna);
+        float ab = (m1 == -INFINITY || mnb == -INFINITY) ? 0.0f : fast::exp2(m1 - mnb);
+        m0 = mna; m1 = mnb; l0 *= aa; l1 *= ab;
+
+        #pragma unroll
+        for (int b = 0; b < 8; ++b)
+            for (int c = 0; c < 4; ++c) { cO[b * 8 + c] *= aa; cO[b * 8 + 4 + c] *= ab; }
+
+        float rsa = 0.0f, rsb = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float pa = (m0 == -INFINITY || cS[b * 8 + c]     == -INFINITY) ? 0.0f : fast::exp2(cS[b * 8 + c]     - m0);
+                float pb = (m1 == -INFINITY || cS[b * 8 + 4 + c] == -INFINITY) ? 0.0f : fast::exp2(cS[b * 8 + 4 + c] - m1);
+                cP[b * 8 + c] = bfloat(pa); cP[b * 8 + 4 + c] = bfloat(pb);
+                rsa += pa; rsb += pb;
+            }
+        }
+        rsa += simd_shuffle_xor(rsa, ushort(1)); rsa += simd_shuffle_xor(rsa, ushort(8));
+        rsb += simd_shuffle_xor(rsb, ushort(1)); rsb += simd_shuffle_xor(rsb, ushort(8));
+        l0 += rsa; l1 += rsb;
+
+        opPV.run(cP, tV, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!sg_valid) return;
+    if (qm0 >= q_start && qm0 < p.M) {
+        float inv = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        device bfloat* o = O_out + (ulong(qm0) * p.num_q_heads + qh_sg) * D;
+        device const bfloat* g = (p.gate_stride > 0)
+            ? (qkvg_buf + ulong(qm0) * p.gate_stride + p.gate_offset + ulong(qh_sg) * D) : nullptr;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) for (int c = 0; c < 4; ++c) {
+            int col = b * 16 + fn + c;
+            float v = cO[b * 8 + c] * inv;
+            if (p.gate_stride > 0) v = float(bfloat(v)) * sigmoid_f32(float(g[col]));
+            o[col] = bfloat(v);
+        }
+    }
+    if (qm1 >= q_start && qm1 < p.M) {
+        float inv = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        device bfloat* o = O_out + (ulong(qm1) * p.num_q_heads + qh_sg) * D;
+        device const bfloat* g = (p.gate_stride > 0)
+            ? (qkvg_buf + ulong(qm1) * p.gate_stride + p.gate_offset + ulong(qh_sg) * D) : nullptr;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) for (int c = 0; c < 4; ++c) {
+            int col = b * 16 + fn + c;
+            float v = cO[b * 8 + 4 + c] * inv;
+            if (p.gate_stride > 0) v = float(bfloat(v)) * sigmoid_f32(float(g[col]));
+            o[col] = bfloat(v);
+        }
+    }
+}
+
+kernel void fa_m6_prefill_fast16_bk32_sg8_q8(
+    device bfloat*       Q_hm     [[buffer(0)]],
+    device const uchar*  K_q8     [[buffer(1)]],
+    device const half2*  K_meta   [[buffer(2)]],
+    device const uchar*  V_q8     [[buffer(3)]],
+    device const half2*  V_meta   [[buffer(4)]],
+    device bfloat*       O_out    [[buffer(5)]],
+    device const bfloat* qkvg_buf [[buffer(6)]],
+    constant FaDecodeParams& p    [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    threadgroup bfloat Ks[32 * 128];
+    threadgroup bfloat Vs[32 * 128];
+    fa_m6_prefill_fast16_q8_impl<32, 8>(
+        Q_hm, K_q8, K_meta, V_q8, V_meta, O_out, qkvg_buf, p, Ks, Vs, tgid, tid, sg, lane);
+}
+
+// 2. Fast Tree & M=1 Decode Q8 FlashAttention (16 KB TG, 8 SGs/TG, 2x less KV bandwidth!)
+template <int BK, int NSG, bool SPLIT_OUT>
+inline void fa_m6_tree_fast16_q8_impl(
+    device bfloat*       Q_hm,
+    device const uchar*  K_q8,
+    device const half2*  K_meta,
+    device const uchar*  V_q8,
+    device const half2*  V_meta,
+    device const uint*   tree_msk,
+    device const int*    tree_depth,
+    device bfloat*       O_out,
+    device const bfloat* qkvg_buf,
+    device float*        O_part,
+    device float*        L_max,
+    device float*        L_sum,
+    constant FaDecodeParams& p,
+    threadgroup bfloat*  Ks,
+    threadgroup bfloat*  Vs,
+    uint3 tgid, uint tid, uint sg, uint lane)
+{
+    constexpr int BM  = 16;
+    constexpr int D   = 128;
+    constexpr int NB  = BK / 16;
+    constexpr uint NTH = NSG * 32;
+
+    uint split = tgid.x;
+    uint kvh   = tgid.y;
+    uint G     = p.num_q_heads / p.num_kv_heads;
+    uint g_blks = (G + NSG - 1) / NSG;
+    uint g_blk = tgid.z % g_blks;
+    uint m_blk = tgid.z / g_blks;
+    uint q_start = m_blk * BM;
+    if (split >= p.num_splits || kvh >= p.num_kv_heads || q_start >= p.M) return;
+
+    uint g_base   = g_blk * NSG;
+    uint qh_sg    = kvh * G + min(g_base + sg, G - 1);
+    bool sg_valid = (g_base + sg) < G;
+
+    uint total_kv  = p.kv_len + p.M;
+    uint start_pos = (p.sliding_window > 0 && p.kv_len > p.sliding_window) ? (p.kv_len - p.sliding_window) : 0;
+    uint active_len = total_kv - start_pos;
+    uint chunk = ((active_len + p.num_splits - 1) / p.num_splits + BK - 1) & ~(BK - 1);
+    uint t_beg = start_pos + split * chunk;
+    uint t_end = min(t_beg + chunk, total_kv);
+
+    constexpr auto descQK = matmul2d_descriptor(
+        16, BK, D, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto descPV = matmul2d_descriptor(
+        16, D, BK, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descQK, execution_simdgroups<1>> opQK;
+    matmul2d<descPV, execution_simdgroups<1>> opPV;
+
+    uint q0_off = (p.M >= 16) ? min(q_start, p.M - 16) : 0;
+    uint q_rows = min(16u, p.M - q0_off);
+    device bfloat* q_head_ptr = Q_hm + ulong(qh_sg) * p.M * D;
+    array<int32_t, 2> q_strides = {1, D};
+    auto tQ = tensor(q_head_ptr + ulong(q0_off) * D, dextents<int32_t, 2>(D, int(q_rows)), q_strides);
+    auto tK = tensor(Ks, dextents<int32_t, 2>(D, BK));
+    auto tV = tensor(Vs, dextents<int32_t, 2>(D, BK));
+
+    auto cS = opQK.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(tQ)>, remove_addrspace_t<decltype(tK)>, float>();
+    auto cP = opPV.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto cO = opPV.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(cP)>, remove_addrspace_t<decltype(tV)>, float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) cO[i] = 0.0f;
+
+    short2 coord = fa_frag_coord(lane);
+    int fm = coord.y, fn = coord.x;
+
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+    uint qm0 = q0_off + uint(fm), qm1 = q0_off + uint(fm + 8);
+    uint m_id0 = min(qm0, p.M - 1);
+    uint m_id1 = min(qm1, p.M - 1);
+    uint msk0  = tree_msk[m_id0];
+    uint msk1  = tree_msk[m_id1];
+    int  qpos0 = int(p.kv_len) + tree_depth[m_id0];
+    int  qpos1 = int(p.kv_len) + tree_depth[m_id1];
+
+    ulong kv_stride = ulong(p.num_kv_heads) * D;
+    ulong kv_h_off  = ulong(kvh) * D;
+    uint rcap = p.ring_cap;
+
+    for (uint t0 = t_beg; t0 < t_end; t0 += BK) {
+        uint tile_len = min(uint(BK), t_end - t0);
+        bool need_mask = (t0 + BK > p.kv_len) || (tile_len < uint(BK))
+                      || (p.sliding_window > 0 && t0 < start_pos + p.M + 16);
+
+        uint base_phys = (rcap > 0) ? (t0 % rcap) : t0;
+        for (uint idx = tid; idx < (BK * D) / 4; idx += NTH) {
+            uint tr = idx >> 5;
+            uint c  = (idx & 31u) * 4;
+            if (tr < tile_len) {
+                uint phys = base_phys + tr;
+                if (rcap > 0 && phys >= rcap) phys -= rcap;
+                ulong sidx = ulong(phys) * p.num_kv_heads + kvh;
+                ulong off  = ulong(phys) * kv_stride + kv_h_off + c;
+                half2 km = K_meta[sidx];
+                half2 vm = V_meta[sidx];
+                uchar4 kq = *(device const uchar4*)(K_q8 + off);
+                uchar4 vq = *(device const uchar4*)(V_q8 + off);
+                *(threadgroup bfloat4*)(Ks + tr * D + c) = bfloat4(fma(float4(kq), float(km.x), float(km.y)));
+                *(threadgroup bfloat4*)(Vs + tr * D + c) = bfloat4(fma(float4(vq), float(vm.x), float(vm.y)));
+            } else {
+                *(threadgroup bfloat4*)(Ks + tr * D + c) = bfloat4(0.0bf);
+                *(threadgroup bfloat4*)(Vs + tr * D + c) = bfloat4(0.0bf);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        opQK.run(tQ, tK, cS);
+
+        float rma = -INFINITY, rmb = -INFINITY;
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float sa = cS[b * 8 + c], sb = cS[b * 8 + 4 + c];
+                if (need_mask) {
+                    uint tc = uint(b * 16 + fn + c), t = t0 + tc;
+                    bool va = (tc < tile_len);
+                    bool vb = (tc < tile_len);
+                    if (va) {
+                        if (t < p.kv_len) {
+                            if (p.sliding_window > 0 && qpos0 >= int(t + p.sliding_window)) va = false;
+                        } else {
+                            va = (((msk0 >> (t - p.kv_len)) & 1u) != 0u);
+                        }
+                    }
+                    if (vb) {
+                        if (t < p.kv_len) {
+                            if (p.sliding_window > 0 && qpos1 >= int(t + p.sliding_window)) vb = false;
+                        } else {
+                            vb = (((msk1 >> (t - p.kv_len)) & 1u) != 0u);
+                        }
+                    }
+                    if (!va) { sa = -INFINITY; cS[b * 8 + c] = -INFINITY; }
+                    if (!vb) { sb = -INFINITY; cS[b * 8 + 4 + c] = -INFINITY; }
+                }
+                rma = max(rma, sa); rmb = max(rmb, sb);
+            }
+        }
+        rma = max(rma, simd_shuffle_xor(rma, ushort(1))); rma = max(rma, simd_shuffle_xor(rma, ushort(8)));
+        rmb = max(rmb, simd_shuffle_xor(rmb, ushort(1))); rmb = max(rmb, simd_shuffle_xor(rmb, ushort(8)));
+
+        float mna = max(m0, rma), mnb = max(m1, rmb);
+        float aa = (m0 == -INFINITY || mna == -INFINITY) ? 0.0f : fast::exp2(m0 - mna);
+        float ab = (m1 == -INFINITY || mnb == -INFINITY) ? 0.0f : fast::exp2(m1 - mnb);
+        m0 = mna; m1 = mnb; l0 *= aa; l1 *= ab;
+
+        #pragma unroll
+        for (int b = 0; b < 8; ++b)
+            for (int c = 0; c < 4; ++c) { cO[b * 8 + c] *= aa; cO[b * 8 + 4 + c] *= ab; }
+
+        float rsa = 0.0f, rsb = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float pa = (m0 == -INFINITY || cS[b * 8 + c]     == -INFINITY) ? 0.0f : fast::exp2(cS[b * 8 + c]     - m0);
+                float pb = (m1 == -INFINITY || cS[b * 8 + 4 + c] == -INFINITY) ? 0.0f : fast::exp2(cS[b * 8 + 4 + c] - m1);
+                cP[b * 8 + c] = bfloat(pa); cP[b * 8 + 4 + c] = bfloat(pb);
+                rsa += pa; rsb += pb;
+            }
+        }
+        rsa += simd_shuffle_xor(rsa, ushort(1)); rsa += simd_shuffle_xor(rsa, ushort(8));
+        rsb += simd_shuffle_xor(rsb, ushort(1)); rsb += simd_shuffle_xor(rsb, ushort(8));
+        l0 += rsa; l1 += rsb;
+
+        opPV.run(cP, tV, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!sg_valid) return;
+    if constexpr (!SPLIT_OUT) {
+        if (qm0 >= q_start && qm0 < p.M) {
+            float inv = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+            device bfloat* o = O_out + (ulong(qm0) * p.num_q_heads + qh_sg) * D;
+            device const bfloat* g = (p.gate_stride > 0)
+                ? (qkvg_buf + ulong(qm0) * p.gate_stride + p.gate_offset + ulong(qh_sg) * D) : nullptr;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) for (int c = 0; c < 4; ++c) {
+                int col = b * 16 + fn + c;
+                float v = cO[b * 8 + c] * inv;
+                if (p.gate_stride > 0) v = float(bfloat(v)) * sigmoid_f32(float(g[col]));
+                o[col] = bfloat(v);
+            }
+        }
+        if (qm1 >= q_start && qm1 < p.M) {
+            float inv = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+            device bfloat* o = O_out + (ulong(qm1) * p.num_q_heads + qh_sg) * D;
+            device const bfloat* g = (p.gate_stride > 0)
+                ? (qkvg_buf + ulong(qm1) * p.gate_stride + p.gate_offset + ulong(qh_sg) * D) : nullptr;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) for (int c = 0; c < 4; ++c) {
+                int col = b * 16 + fn + c;
+                float v = cO[b * 8 + 4 + c] * inv;
+                if (p.gate_stride > 0) v = float(bfloat(v)) * sigmoid_f32(float(g[col]));
+                o[col] = bfloat(v);
+            }
+        }
+    } else {
+        constexpr float kLn2 = 0.6931471805599453f;
+        if (qm0 >= q_start && qm0 < p.M) {
+            ulong slot = (ulong(split) * p.M + qm0) * p.num_q_heads + qh_sg;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) for (int c = 0; c < 4; ++c)
+                O_part[slot * D + b * 16 + fn + c] = cO[b * 8 + c];
+            if (fn == 0) {
+                L_max[slot] = (m0 == -INFINITY) ? -INFINITY : (m0 * kLn2);
+                L_sum[slot] = l0;
+            }
+        }
+        if (qm1 >= q_start && qm1 < p.M) {
+            ulong slot = (ulong(split) * p.M + qm1) * p.num_q_heads + qh_sg;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) for (int c = 0; c < 4; ++c)
+                O_part[slot * D + b * 16 + fn + c] = cO[b * 8 + 4 + c];
+            if (fn == 0) {
+                L_max[slot] = (m1 == -INFINITY) ? -INFINITY : (m1 * kLn2);
+                L_sum[slot] = l1;
+            }
+        }
+    }
+}
+
+kernel void fa_m6_tree_fast16_1pass_q8(
+    device bfloat*       Q_hm       [[buffer(0)]],
+    device const uchar*  K_q8       [[buffer(1)]],
+    device const half2*  K_meta     [[buffer(2)]],
+    device const uchar*  V_q8       [[buffer(3)]],
+    device const half2*  V_meta     [[buffer(4)]],
+    device const uint*   tree_msk   [[buffer(5)]],
+    device const int*    tree_depth [[buffer(6)]],
+    device bfloat*       O_out      [[buffer(7)]],
+    device const bfloat* qkvg_buf   [[buffer(8)]],
+    constant FaDecodeParams& p      [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    threadgroup bfloat Ks[32 * 128];
+    threadgroup bfloat Vs[32 * 128];
+    fa_m6_tree_fast16_q8_impl<32, 8, false>(
+        Q_hm, K_q8, K_meta, V_q8, V_meta, tree_msk, tree_depth, O_out, qkvg_buf,
+        nullptr, nullptr, nullptr, p, Ks, Vs, tgid, tid, sg, lane);
+}
+
+kernel void fa_m6_tree_fast16_split_q8(
+    device bfloat*       Q_hm       [[buffer(0)]],
+    device const uchar*  K_q8       [[buffer(1)]],
+    device const half2*  K_meta     [[buffer(2)]],
+    device const uchar*  V_q8       [[buffer(3)]],
+    device const half2*  V_meta     [[buffer(4)]],
+    device const uint*   tree_msk   [[buffer(5)]],
+    device const int*    tree_depth [[buffer(6)]],
+    device float*        O_part     [[buffer(7)]],
+    device float*        L_max      [[buffer(8)]],
+    device float*        L_sum      [[buffer(9)]],
+    constant FaDecodeParams& p      [[buffer(10)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    threadgroup bfloat Ks[32 * 128];
+    threadgroup bfloat Vs[32 * 128];
+    fa_m6_tree_fast16_q8_impl<32, 8, true>(
+        Q_hm, K_q8, K_meta, V_q8, V_meta, tree_msk, tree_depth, nullptr, nullptr,
+        O_part, L_max, L_sum, p, Ks, Vs, tgid, tid, sg, lane);
+}
+
+// ============================================================================
 // ZERO-Qs-TG Native BF16 Bidirectional Attention for DFlash-2 (NSG=4 = exact G=4!)
 //   16 KB TG mem, 2 barriers/tile, reads KV cache ONCE across all 4 Q-heads!
 //   Grid: (1, num_kv_heads, ceil(G/4)) | TG: 128 threads (4 simdgroups)

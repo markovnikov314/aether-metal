@@ -10,7 +10,8 @@ AETHER compiles into a single **`3.1 MB` native binary** (`933 KB` Metal shader 
 
 - **Native GS256 K-Permuted Tile-128 Packing**: Automatically detects native group-size-256 quantization metadata at load time, reducing 30B INT4 weight traffic from `14.91 GB` to `13.67 GB` per forward pass (`-8.3%`).
 - **Mega-Fused W4A8 Prefill Kernels**: Fuses `gate_proj`, `up_proj`, `SwiGLU`, and per-group-256 INT8 activation quantization inside a single 16 KB threadgroup-memory kernel (`33.8 TOPS` on M6 NAX), eliminating BF16 MLP intermediate round-trips.
-- **D-Sharded Direct-Tensor FlashAttention**: Streams `K` and `V` directly from device tensors into Metal 4 cooperative matrix instructions with zero K/V threadgroup copies, lazy row rescaling, fused output-gate epilogues, and modulo-safe sliding-window ring wrap (`17–18 TFLOPS` on M6).
+- **Affine-8 KV Cache (Default) & BF16 Option**: Fused in-register QK-Norm + RoPE + Affine-8 (`uint8` + packed `half2` scale/min) KV quantization cuts KV VRAM, long-context decode bandwidth, and RadixAttention cache storage by nearly **2×** (`--kv-cache q8`, default; `--kv-cache bf16` for full 16-bit precision).
+- **D-Sharded Direct-Tensor FlashAttention**: Native BF16 and Affine-8 Q8 prefill & split-KV decode kernels with lazy row rescaling, fused output-gate epilogues, and modulo-safe sliding-window ring wrap (`17–18 TFLOPS` on M6).
 - **DFlash-2 Speculative Tree Decoding**: GPU-side top-k candidate selection, pairwise-scored multi-hop speculative trees, hybrid suffix lookup, deferred O(1) non-aliasing KV compaction, and unbiased greedy and stochastic tree verification.
 - **Persistent RadixAttention Prefix Cache (RAM + NVMe SSD)**: Block-hashed prefix tree (`64`-token blocks) with `5.5×` global-only RAM compression outside the sliding window and leaf-first LRU eviction — delivering up to **`311×` TTFT speedup** at 32K context inside 1 GB RAM.
 - **OpenAI-Compatible Local HTTP Server**: Built-in zero-dependency `aether serve` exposing `/v1/chat/completions` (streaming SSE, reasoning/content split, tool calling), `/v1/completions`, `/v1/models`, and `/health`, backed automatically by persistent RadixAttention prefix caching.
@@ -134,10 +135,11 @@ cargo test --release
   --model /path/to/Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit \
   --draft /path/to/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit \
   --port 8000 \
-  --max-seq 32768
+  --max-seq 32768 \
+  --kv-cache q8
 ```
 
-RadixAttention prefix caching is enabled by default in `aether serve` (add `--prefix-cache-dir ~/.cache/aether-radix` for NVMe persistence across restarts, `--api-key <token>` or `AETHER_API_KEY` for Bearer auth, and `--no-prefix-cache` to disable).
+Affine-8 KV cache (`--kv-cache q8`, alias `8`) and RadixAttention prefix caching are enabled by default in `aether serve` (pass `--kv-cache bf16` for full 16-bit KV, `--prefix-cache-dir ~/.cache/aether-radix` for NVMe persistence across restarts, `--api-key <token>` or `AETHER_API_KEY` for Bearer auth, and `--no-prefix-cache` to disable prefix caching).
 
 Supported endpoints:
 - `GET  /health`

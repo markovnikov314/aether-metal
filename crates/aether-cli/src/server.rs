@@ -15,6 +15,7 @@ use crate::glimmer_runner::{
     build_latin_draft_vocab_ids, generate_stream, make_radix_cache, DecodeOpts,
 };
 use aether_rt::{
+    kv_cache::KvPrecision,
     models::{dflash2::DFlash2Drafter, muse_glimmer::MuseGlimmerModel},
     radix_cache::RadixPrefixCache,
     spec_tree::SamplingParams,
@@ -45,6 +46,7 @@ pub struct ServeConfig {
     pub draft_dir: Option<String>,
     pub model_name: Option<String>,
     pub max_seq: usize,
+    pub kv_precision: KvPrecision,
     pub opts: DecodeOpts,
     pub api_key: Option<String>,
     pub prefix_cache: bool,
@@ -65,6 +67,7 @@ struct SharedServer {
     model_id: String,
     created_ts: u64,
     max_seq: usize,
+    kv_precision: KvPrecision,
     opts: DecodeOpts,
     api_key: Option<String>,
     radix_enabled: bool,
@@ -964,6 +967,7 @@ fn handle_health(shared: &SharedServer, stream: &mut TcpStream) {
         "status": "ok",
         "model": shared.model_id,
         "max_seq": shared.max_seq,
+        "kv_cache": shared.kv_precision.as_str(),
         "radix_cache": shared.radix_enabled,
         "active_gpu_gb": (mem.active_bytes as f64 / 1e9 * 100.0).round() / 100.0,
         "peak_gpu_gb": (mem.peak_bytes as f64 / 1e9 * 100.0).round() / 100.0,
@@ -1737,7 +1741,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|d| d.cfg.dflash_config.target_layer_ids.clone())
         .unwrap_or_default();
-    let model = MuseGlimmerModel::load(ctx.clone(), &cfg.model_dir, cfg.max_seq, cap_layers)?;
+    let model = MuseGlimmerModel::load(ctx.clone(), &cfg.model_dir, cfg.max_seq, cap_layers, cfg.kv_precision)?;
     let radix = if cfg.prefix_cache || cfg.prefix_cache_dir.is_some() {
         Some(make_radix_cache(
             &model,
@@ -1763,8 +1767,9 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
         t_load.elapsed().as_secs_f64()
     );
     eprintln!(
-        "[aether] Model={} | draft={} | max_seq={} | radix={} | auth={} | active={:.2} GB peak={:.2} GB",
+        "[aether] Model={} | kv={} | draft={} | max_seq={} | radix={} | auth={} | active={:.2} GB peak={:.2} GB",
         model_id,
+        cfg.kv_precision.as_str(),
         if drafter.is_some() { "DFlash-2" } else { "off" },
         cfg.max_seq,
         radix_desc,
@@ -1781,6 +1786,7 @@ pub fn run_serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
         model_id,
         created_ts: unix_now(),
         max_seq: cfg.max_seq,
+        kv_precision: cfg.kv_precision,
         opts: cfg.opts,
         api_key: cfg.api_key,
         radix_enabled: radix.is_some(),

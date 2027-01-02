@@ -44,7 +44,8 @@ pub fn block_hash(parent_hash: u128, tokens: &[i32; BLOCK_TOKENS]) -> u128 {
     fnv128_chain(parent_hash, &bytes)
 }
 
-/// Fingerprint tying cached KV blocks strictly to a specific model + drafter geometry.
+/// Fingerprint tying cached KV blocks strictly to a specific model, drafter, and KV precision.
+#[allow(clippy::too_many_arguments)]
 pub fn model_fingerprint(
     num_layers: usize,
     num_global: usize,
@@ -55,12 +56,13 @@ pub fn model_fingerprint(
     sliding_window: usize,
     dflash_layers: usize,
     dflash_kv_heads: usize,
+    kv_precision_tag: usize,
 ) -> u128 {
     const OFFSET: u128 = 0x6C62272E_07BB0142_62B82175_6295C58D;
-    let mut buf = Vec::with_capacity(9 * 8);
+    let mut buf = Vec::with_capacity(10 * 8);
     for v in [
         num_layers, num_global, num_sliding, hidden_size, num_kv_heads,
-        head_dim, sliding_window, dflash_layers, dflash_kv_heads,
+        head_dim, sliding_window, dflash_layers, dflash_kv_heads, kv_precision_tag,
     ] {
         buf.extend_from_slice(&(v as u64).to_le_bytes());
     }
@@ -568,7 +570,7 @@ mod tests {
     fn test_radix_cache_ram_and_persistent_disk() {
         let tmp = std::env::temp_dir().join(format!("aether_radix_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let fp = model_fingerprint(52, 13, 39, 6656, 2, 128, 2048, 5, 8);
+        let fp = model_fingerprint(52, 13, 39, 6656, 2, 128, 2048, 5, 8, 8);
 
         let toks: Vec<i32> = (0..192).collect(); // 3 blocks of 64
         let make_payload = |tag: u8| KvBlockPayload {
@@ -626,7 +628,7 @@ mod tests {
 
     #[test]
     fn test_radix_cache_global_compression_preserves_long_prefix() {
-        let fp = model_fingerprint(52, 13, 39, 6656, 2, 128, 128, 5, 8);
+        let fp = model_fingerprint(52, 13, 39, 6656, 2, 128, 128, 5, 8, 8);
         // 10 blocks: full payload = 10 * 3584 = 35.8 KB, compressed = 4 * 1024 + 6 * 3584 = 25.6 KB.
         // Budget = 26 KB -> MUST compress old blocks to global-only instead of evicting block 0!
         let mut c = RadixPrefixCache::new(fp, 128, 26 * 1024, None, 0).unwrap();
@@ -666,7 +668,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("aether_radix_corrupt_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
-        let fp = model_fingerprint(52, 13, 39, 6656, 2, 128, 128, 5, 8);
+        let fp = model_fingerprint(52, 13, 39, 6656, 2, 128, 128, 5, 8, 8);
         let blk = [7i32; BLOCK_TOKENS];
         let h = block_hash(fp, &blk);
         // Craft a malicious 308-byte header claiming 4 GiB global_kv length!

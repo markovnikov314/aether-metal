@@ -5,7 +5,7 @@ mod glimmer_runner;
 mod server;
 
 use aether_format::{gguf::GgufFile, safetensors::SafetensorsStore};
-use aether_rt::MetalContext;
+use aether_rt::{kv_cache::KvPrecision, MetalContext};
 use bytemuck::{Pod, Zeroable};
 use std::collections::BTreeMap;
 use std::env;
@@ -139,6 +139,15 @@ fn default_model_path(env_key: &str, subdir: &str) -> String {
     format!("{home}/models/{subdir}")
 }
 
+fn default_kv_precision() -> Result<KvPrecision, Box<dyn std::error::Error>> {
+    if let Ok(v) = env::var("AETHER_KV_CACHE") {
+        if !v.is_empty() {
+            return Ok(KvPrecision::parse(&v)?);
+        }
+    }
+    Ok(KvPrecision::Q8)
+}
+
 fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, Box<dyn std::error::Error>> {
     *i += 1;
     args.get(*i)
@@ -161,6 +170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut prompt = "Write a 3-line haiku about Apple Silicon GPU speed.".to_string();
             let mut max_tokens = 128usize;
             let mut max_seq = 8192usize;
+            let mut kv_precision = default_kv_precision()?;
             let mut opts = glimmer_runner::DecodeOpts::default();
             let mut temp = 0.0f32;
             let mut raw_prompt = false;
@@ -177,6 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--prompt" => { prompt = next_arg(&args, &mut i, "--prompt")?.to_string(); }
                     "--max-tokens" => { max_tokens = next_arg(&args, &mut i, "--max-tokens")?.parse()?; }
                     "--max-seq" => { max_seq = next_arg(&args, &mut i, "--max-seq")?.parse()?; }
+                    "--kv-cache" => { kv_precision = KvPrecision::parse(next_arg(&args, &mut i, "--kv-cache")?)?; }
                     "--min-chain" => { opts.min_chain = next_arg(&args, &mut i, "--min-chain")?.parse()?; }
                     "--chain-boost" => { opts.chain_boost = next_arg(&args, &mut i, "--chain-boost")?.parse()?; }
                     "--branch-thresh" => { opts.branch_thresh = next_arg(&args, &mut i, "--branch-thresh")?.parse()?; }
@@ -204,6 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 prompt,
                 max_tokens,
                 max_seq,
+                kv_precision,
                 opts,
                 sampling: aether_rt::spec_tree::SamplingParams {
                     temperature: temp,
@@ -252,6 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut draft_dir: Option<String> = Some(default_model_path("AETHER_DRAFT_DIR", "Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit"));
             let mut model_name: Option<String> = None;
             let mut max_seq = 32768usize;
+            let mut kv_precision = default_kv_precision()?;
             let mut opts = glimmer_runner::DecodeOpts::default();
             let mut api_key: Option<String> = env::var("AETHER_API_KEY").ok().filter(|s| !s.is_empty());
             let mut prefix_cache = true;
@@ -268,6 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--no-draft" => { draft_dir = None; }
                     "--model-name" => { model_name = Some(next_arg(&args, &mut i, "--model-name")?.to_string()); }
                     "--max-seq" => { max_seq = next_arg(&args, &mut i, "--max-seq")?.parse()?; }
+                    "--kv-cache" => { kv_precision = KvPrecision::parse(next_arg(&args, &mut i, "--kv-cache")?)?; }
                     "--api-key" => { api_key = Some(next_arg(&args, &mut i, "--api-key")?.to_string()); }
                     "--no-prefix-cache" => { prefix_cache = false; }
                     "--prefix-cache-dir" => { prefix_cache = true; prefix_cache_dir = Some(PathBuf::from(next_arg(&args, &mut i, "--prefix-cache-dir")?)); }
@@ -291,6 +305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 draft_dir,
                 model_name,
                 max_seq,
+                kv_precision,
                 opts,
                 api_key,
                 prefix_cache,
@@ -303,6 +318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut model_dir = default_model_path("AETHER_MODEL_DIR", "Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit");
             let mut draft_dir: Option<String> = Some(default_model_path("AETHER_DRAFT_DIR", "Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit"));
             let mut max_seq = 16384usize;
+            let mut kv_precision = default_kv_precision()?;
             let mut opts = glimmer_runner::DecodeOpts::default();
             let mut prefix_cache = false;
             let mut prefix_cache_dir: Option<PathBuf> = None;
@@ -315,6 +331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--draft" => { draft_dir = Some(next_arg(&args, &mut i, "--draft")?.to_string()); }
                     "--no-draft" => { draft_dir = None; }
                     "--max-seq" => { max_seq = next_arg(&args, &mut i, "--max-seq")?.parse()?; }
+                    "--kv-cache" => { kv_precision = KvPrecision::parse(next_arg(&args, &mut i, "--kv-cache")?)?; }
                     "--tree-nodes" => { opts.tree_nodes = next_arg(&args, &mut i, "--tree-nodes")?.parse()?; }
                     "--min-chain" => { opts.min_chain = next_arg(&args, &mut i, "--min-chain")?.parse()?; }
                     "--chain-boost" => { opts.chain_boost = next_arg(&args, &mut i, "--chain-boost")?.parse()?; }
@@ -334,6 +351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &model_dir,
                 draft_dir.as_deref(),
                 max_seq,
+                kv_precision,
                 opts,
                 prefix_cache,
                 prefix_cache_dir,
@@ -347,6 +365,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut draft_dir: Option<String> = Some(default_model_path("AETHER_DRAFT_DIR", "Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit"));
             let mut max_tokens = 256usize;
             let mut temp = 0.0f32;
+            let mut kv_precision = default_kv_precision()?;
             let mut opts = glimmer_runner::DecodeOpts::default();
             let mut warmup = 0usize;
             let mut skip_prefill = false;
@@ -358,6 +377,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "--no-draft" => { draft_dir = None; }
                     "--max-tokens" => { max_tokens = next_arg(&args, &mut i, "--max-tokens")?.parse()?; }
                     "--temp" => { temp = next_arg(&args, &mut i, "--temp")?.parse()?; }
+                    "--kv-cache" => { kv_precision = KvPrecision::parse(next_arg(&args, &mut i, "--kv-cache")?)?; }
                     "--tree-nodes" => { opts.tree_nodes = next_arg(&args, &mut i, "--tree-nodes")?.parse()?; }
                     "--min-chain" => { opts.min_chain = next_arg(&args, &mut i, "--min-chain")?.parse()?; }
                     "--chain-boost" => { opts.chain_boost = next_arg(&args, &mut i, "--chain-boost")?.parse()?; }
@@ -375,19 +395,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(format!("invalid --temp {temp}: must be finite and >= 0").into());
             }
             match which {
-                "glimmer" => glimmer_runner::bench_muse_glimmer(&model_dir, draft_dir.as_deref(), max_tokens, temp, opts, warmup, skip_prefill),
+                "glimmer" => glimmer_runner::bench_muse_glimmer(&model_dir, draft_dir.as_deref(), max_tokens, temp, kv_precision, opts, warmup, skip_prefill),
                 other => Err(format!("unknown bench target: {other}").into()),
             }
         }
         _ => {
             println!("AETHER v0.1.0 — Lightweight Apple Silicon LLM Inference Engine");
             println!("Usage:");
-            println!("  aether serve [--host H] [--port P] [--model M] [--draft D] [--max-seq S] [--api-key K] [--prefix-cache-dir DIR]");
-            println!("  aether run [--model M] [--draft D] --prompt P [--max-tokens N] [--max-seq S] [--temp T] [--prefix-cache]");
+            println!("  aether serve [--host H] [--port P] [--model M] [--draft D] [--max-seq S] [--kv-cache q8|bf16] [--api-key K] [--prefix-cache-dir DIR]");
+            println!("  aether run [--model M] [--draft D] --prompt P [--max-tokens N] [--max-seq S] [--kv-cache q8|bf16] [--temp T] [--prefix-cache]");
             println!("  aether info                         Show Metal 4.1 device info & GEMV smoke test");
             println!("  aether inspect <path>               Bounds-checked inspect of MLX Safetensors or GGUF v3");
-            println!("  aether bench glimmer [--model M] [--draft D] [--no-draft] [--max-tokens N] [--temp T]");
-            println!("  aether bench-jsonl [--model M] [--draft D] [--max-seq S] [--prefix-cache] [--prefix-cache-dir DIR]");
+            println!("  aether bench glimmer [--model M] [--draft D] [--no-draft] [--kv-cache q8|bf16] [--max-tokens N] [--temp T]");
+            println!("  aether bench-jsonl [--model M] [--draft D] [--max-seq S] [--kv-cache q8|bf16] [--prefix-cache] [--prefix-cache-dir DIR]");
             println!("  aether bakeoff                      Run Apple Silicon Metal 4.1 kernel micro-benchmarks");
             Ok(())
         }

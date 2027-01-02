@@ -286,6 +286,202 @@ kernel void kv_copy_slot_bf16(
 }
 
 // ============================================================================
+// MEGA-FUSED QK-Norm + NeoX RoPE + Affine-8 Q8 KV Cache Store (Linear or Ring!)
+//   Quantizes K and V directly from live registers into uchar[cap, nkv, D] + half2[cap, nkv]
+//   (scale, min) with ZERO extra dispatches and ZERO intermediate BF16 KV buffer!
+//   Grid: (num_q_heads + 2 * num_kv_heads, M, 1) | TG: (64, 1, 1)
+// ============================================================================
+kernel void qk_norm_rope_kv_store_q8(
+    device const bfloat* qkv_in     [[buffer(0)]],
+    device const bfloat* q_norm_w   [[buffer(1)]],
+    device const bfloat* k_norm_w   [[buffer(2)]],
+    device const int*    tree_depth [[buffer(3)]],
+    device bfloat*       q_out      [[buffer(4)]],
+    device uchar*        k_q8       [[buffer(5)]],
+    device half2*        k_meta     [[buffer(6)]],
+    device uchar*        v_q8       [[buffer(7)]],
+    device half2*        v_meta     [[buffer(8)]],
+    constant QkRopeKvParams& p      [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint head_task = tgid.x;
+    uint m         = tgid.y;
+    uint D         = p.head_dim;
+    uint half_d    = D >> 1; // 64
+    if (m >= p.M || tid >= half_d) return;
+
+    threadgroup float smem[2];
+    threadgroup float smin[2];
+    threadgroup float smax[2];
+
+    bool is_q = head_task < p.num_q_heads;
+    bool is_k = (!is_q) && (head_task < p.num_q_heads + p.num_kv_heads);
+    uint h_idx = is_q ? head_task : (is_k ? (head_task - p.num_q_heads) : (head_task - p.num_q_heads - p.num_kv_heads));
+
+    ulong src_off = ulong(m) * p.row_stride
+                  + (is_q ? ulong(h_idx) * D
+                   : (is_k ? (ulong(p.k_col_off) + ulong(h_idx) * D)
+                           : (ulong(p.v_col_off) + ulong(h_idx) * D)));
+
+    float x0 = float(qkv_in[src_off + tid]);
+    float x1 = float(qkv_in[src_off + tid + half_d]);
+
+    // V: quantize directly from live registers into v_q8 + v_meta!
+    if (!is_q && !is_k) {
+        float lmin = simd_min(min(x0, x1));
+        float lmax = simd_max(max(x0, x1));
+        if (lane == 0) { smin[sg] = lmin; smax[sg] = lmax; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gmin = float(half(min(smin[0], smin[1])));
+        float gmax = max(smax[0], smax[1]);
+        float sc   = float(half(max((gmax - gmin) / 255.0f, 1e-5f)));
+        float inv_sc = 1.0f / sc;
+        bool wc = (p.write_kv_cache & 1u) != 0u;
+        uint slot = wc
+            ? ((p.ring_cap > 0) ? ((p.base_pos + m) % p.ring_cap) : (p.base_pos + m))
+            : m;
+        ulong sidx = ulong(slot) * p.num_kv_heads + h_idx;
+        device uchar* dst = v_q8 + sidx * D;
+        dst[tid]          = uchar(clamp(rint((x0 - gmin) * inv_sc), 0.0f, 255.0f));
+        dst[tid + half_d] = uchar(clamp(rint((x1 - gmin) * inv_sc), 0.0f, 255.0f));
+        if (tid == 0) v_meta[sidx] = half2(half(sc), half(gmin));
+        return;
+    }
+
+    // Q or K: optional RMSNorm (scaleless or weighted)
+    if (p.use_qk_norm > 0) {
+        float ss = x0 * x0 + x1 * x1;
+        ss = simd_sum(ss);
+        if (lane == 0) smem[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total_ss = smem[0] + smem[1];
+        float inv = rsqrt(total_ss / float(D) + p.qk_eps);
+        if (p.use_qk_norm == 1) {
+            x0 = float(bfloat(x0 * inv));
+            x1 = float(bfloat(x1 * inv));
+        } else {
+            device const bfloat* nw = is_q ? q_norm_w : k_norm_w;
+            x0 = float(bfloat(x0 * inv * float(nw[tid])));
+            x1 = float(bfloat(x1 * inv * float(nw[tid + half_d])));
+        }
+        if (is_q && p.qk_scale_factor != 1.0f) {
+            x0 = float(bfloat(x0 * p.qk_scale_factor));
+            x1 = float(bfloat(x1 * p.qk_scale_factor));
+        }
+    }
+
+    // Optional NeoX split-half RoPE
+    if (p.use_rope) {
+        float pos = float(p.use_tree_depths ? (int(p.base_pos) + tree_depth[m]) : int(p.base_pos + m));
+        float inv_freq = pow(p.rope_theta, -2.0f * float(tid) / float(D));
+        float angle = pos * inv_freq;
+        float c = cos(angle);
+        float s = sin(angle);
+        float r0 = x0 * c - x1 * s;
+        float r1 = x0 * s + x1 * c;
+        x0 = r0;
+        x1 = r1;
+    }
+
+    if (is_q) {
+        if ((p.write_kv_cache & 2u) != 0u) {
+            constexpr float kLog2E = 1.4426950408889634f;
+            float sc = rsqrt(float(D)) * kLog2E;
+            device bfloat* dst = q_out + (ulong(h_idx) * p.M + m) * D;
+            dst[tid]          = bfloat(x0 * sc);
+            dst[tid + half_d] = bfloat(x1 * sc);
+        } else {
+            device bfloat* dst = q_out + (ulong(m) * p.num_q_heads + h_idx) * D;
+            dst[tid]          = bfloat(x0);
+            dst[tid + half_d] = bfloat(x1);
+        }
+    } else {
+        float lmin = simd_min(min(x0, x1));
+        float lmax = simd_max(max(x0, x1));
+        if (lane == 0) { smin[sg] = lmin; smax[sg] = lmax; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gmin = float(half(min(smin[0], smin[1])));
+        float gmax = max(smax[0], smax[1]);
+        float sc   = float(half(max((gmax - gmin) / 255.0f, 1e-5f)));
+        float inv_sc = 1.0f / sc;
+        bool wc = (p.write_kv_cache & 1u) != 0u;
+        uint slot = wc
+            ? ((p.ring_cap > 0) ? ((p.base_pos + m) % p.ring_cap) : (p.base_pos + m))
+            : m;
+        ulong sidx = ulong(slot) * p.num_kv_heads + h_idx;
+        device uchar* dst = k_q8 + sidx * D;
+        dst[tid]          = uchar(clamp(rint((x0 - gmin) * inv_sc), 0.0f, 255.0f));
+        dst[tid + half_d] = uchar(clamp(rint((x1 - gmin) * inv_sc), 0.0f, 255.0f));
+        if (tid == 0) k_meta[sidx] = half2(half(sc), half(gmin));
+    }
+}
+
+// Non-aliasing single-slot Q8 KV commit copy for speculative tree branch commits!
+kernel void kv_copy_slot_q8(
+    device uchar* k_q8   [[buffer(0)]],
+    device half2* k_meta [[buffer(1)]],
+    device uchar* v_q8   [[buffer(2)]],
+    device half2* v_meta [[buffer(3)]],
+    constant KvCopySlotParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.num_kv_heads * p.head_dim;
+    if (gid >= total) return;
+    ulong s = ulong(p.src_slot) * total + gid;
+    ulong d = ulong(p.dst_slot) * total + gid;
+    k_q8[d] = k_q8[s];
+    v_q8[d] = v_q8[s];
+    if (gid < p.num_kv_heads) {
+        ulong ms = ulong(p.src_slot) * p.num_kv_heads + gid;
+        ulong md = ulong(p.dst_slot) * p.num_kv_heads + gid;
+        k_meta[md] = k_meta[ms];
+        v_meta[md] = v_meta[ms];
+    }
+}
+
+// High-bandwidth Affine-8 Q8 -> BF16 dequantization into a single reusable 1-layer prefill scratch!
+// Grid: (num_slots, 2 * num_kv_heads, 1) | TG: (32, 1, 1) (32 lanes x 4 elems = D=128, 0 barriers!)
+struct KvDequantParams {
+    uint num_slots;
+    uint num_kv_heads;
+    uint head_dim;
+    uint pad0;
+};
+
+kernel void kv_dequant_q8_to_bf16(
+    device const uchar* k_q8    [[buffer(0)]],
+    device const half2* k_meta  [[buffer(1)]],
+    device const uchar* v_q8    [[buffer(2)]],
+    device const half2* v_meta  [[buffer(3)]],
+    device bfloat*      k_bf16  [[buffer(4)]],
+    device bfloat*      v_bf16  [[buffer(5)]],
+    constant KvDequantParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]])
+{
+    uint slot = tgid.x;
+    uint ht   = tgid.y;
+    uint col  = tid * 4;
+    if (slot >= p.num_slots || col >= p.head_dim) return;
+    bool is_k = ht < p.num_kv_heads;
+    uint h    = is_k ? ht : (ht - p.num_kv_heads);
+    ulong sidx = ulong(slot) * p.num_kv_heads + h;
+    ulong off  = sidx * p.head_dim + col;
+    if (is_k) {
+        half2 m = k_meta[sidx];
+        uchar4 q = *(device const uchar4*)(k_q8 + off);
+        *(device bfloat4*)(k_bf16 + off) = bfloat4(fma(float4(q), float(m.x), float(m.y)));
+    } else {
+        half2 m = v_meta[sidx];
+        uchar4 q = *(device const uchar4*)(v_q8 + off);
+        *(device bfloat4*)(v_bf16 + off) = bfloat4(fma(float4(q), float(m.x), float(m.y)));
+    }
+}
+
+// ============================================================================
 // Elementwise Fused Ops: Attention Output Gate, SwiGLU, Residual, CenteredRMSNorm Res
 // ============================================================================
 struct AttnGateParams {
